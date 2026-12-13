@@ -1,0 +1,14 @@
+param(
+    [ValidateSet('Debug','Release')][string]$Config = 'Release'
+)
+$ErrorActionPreference = 'Stop'
+$msbuild = & "${env:ProgramFiles}\Microsoft Visual Studio\2022\Community\Common7\Tools\vswhere.exe" `
+    -latest -products * -requires Microsoft.Component.MSBuild -find MSBuild\**\Bin\MSBuild.exe |
+    Select-Object -First 1
+if (-not $msbuild) { throw 'MSBuild not found; open the solution in VS once, or fix vswhere path' }
+
+foreach ($p in 'driver\hwidspoof.vcxproj', 'tool\hwidctl.vcxproj') {
+    & $msbuild $p /m /p:Configuration=$Config /p:Platform=x64 /v:minimal
+    if ($LASTEXITCODE) { throw "build failed: $p" }
+}
+"built $Config x64"

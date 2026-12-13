@@ -1,0 +1,13 @@
+git init; git add -A; git commit -m "hwidspoof v3"
+
+# on the test VM, elevated
+bcdedit /set testsigning on
+bcdedit /set nointegritychecks off
+# reboot, turn off Memory Integrity
+
+.\build.ps1
+.\sign.ps1 -NewCert
+.\scripts\install.ps1
+.\scripts\gate.ps1
+.\hwidctl.exe get; .\hwidctl.exe test      # PASS ran=0xf
+.\scripts\gate.ps1; .\hwidctl.exe regen; .\scripts\gate.ps1

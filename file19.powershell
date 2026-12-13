@@ -1,0 +1,56 @@
+$ErrorActionPreference = 'Stop'
+$fail = @()
+function Note($m) { "  - $m"; $script:fail += $m }
+
+$bcd = (bcdedit /enum) -join "`n"
+"TestSign : $($bcd -match 'testsigning\s+Yes')"
+"SecureBt : $(try { Confirm-SecureBootUEFI } catch { 'n/a' })"
+"HVCI     : $((Get-CimInstance -Namespace root\Microsoft\Windows\DeviceGuard `
+            -ClassName Win32_DeviceGuard).SecurityServicesRunning -contains 2)"
+
+$svc = (Get-Service HwidSpoof -ErrorAction SilentlyContinue).Status
+if ($svc -ne 'Running') { Note "service is '$svc'" }
+
+$r = & .\hwidctl.exe test 2>&1
+$r
+if ($r -notmatch '^PASS') { Note 'kernel self-test failed' }
+
+$uuid = (Get-CimInstance Win32_ComputerSystemProduct).UUID
+$bios = (Get-CimInstance Win32_BIOS).SerialNumber
+$disk = (Get-CimInstance Win32_DiskDrive | Where-Object Index -eq 0).SerialNumber
+$guid = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Cryptography').MachineGuid
+$vol  = try { (Get-Volume -DriveLetter C).SerialNumber } catch { '' }
+
+"UUID : $uuid"
+"BIOS : $bios"
+"Disk : $disk"
+"Guid : $guid"
+"Vol  : $vol"
+
+if (-not $uuid) { Note 'SMBIOS uuid empty' }
+if ($uuid -eq '00000000-0000-0000-0000-000000000000') { Note 'uuid is still the firmware default' }
+if ($vol -and -not $vol) { Note 'volume serial unreadable' }
+
+& .\hwidctl.exe regen | Out-Null
+Start-Sleep -Milliseconds 1200
+
+$uuid2 = (Get-CimInstance Win32_ComputerSystemProduct).UUID
+$bios2 = (Get-CimInstance Win32_BIOS).SerialNumber
+$disk2 = (Get-CimInstance Win32_DiskDrive | Where-Object Index -eq 0).SerialNumber
+$guid2 = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Cryptography').MachineGuid
+
+if ("$uuid|$bios|$disk|$guid" -eq "$uuid2|$bios2|$disk2|$guid2") { Note 'regen changed nothing' }
+if ($disk2 -and $disk -and $disk2.Length -ne $disk.Length) {
+    Note "disk serial length moved $($disk.Length)->$($disk2.Length)"
+}
+
+# cross-source consistency: serial must appear in the SCSI instance keys
+$inst = @(Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Enum\SCSI' -ErrorAction SilentlyContinue |
+          ForEach-Object { Get-ChildItem $_.PSPath -ErrorAction SilentlyContinue } |
+          Select-Object -ExpandProperty PSChildName)
+if ($inst.Count -and $disk2 -and ($inst -join ',') -notlike "*$disk2*") {
+    Note 'disk serial absent from Enum\SCSI instances (sources disagree)'
+}
+
+if ($fail) { "`nGATE: FAIL"; exit 1 }
+"`nGATE: PASS"

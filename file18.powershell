@@ -1,0 +1,15 @@
+$ErrorActionPreference = 'Continue'
+if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
+        ).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    throw 'run elevated'
+}
+
+sc.exe stop HwidSpoof | Out-Null
+Start-Sleep -Milliseconds 500
+sc.exe delete HwidSpoof | Out-Null
+
+if (Test-Path 'HKLM:\SYSTEM\CurrentControlSet\Services\HwidSpoof') {
+    'service key still present - reboot to finish removal'
+} else {
+    'service removed (config kept at HKLM\SOFTWARE\HwidSpoof)'
+}

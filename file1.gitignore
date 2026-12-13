@@ -1,0 +1,20 @@
+# build output
+x64/
+Debug/
+Release/
+*.sys
+*.pdb
+*.obj
+*.ilk
+*.exp
+*.lib
+*.log
+*.VC.db
+*.VC.opendb
+.vs/
+ipch/
+# signing artifacts
+*.cer
+*.pfx
+# local config
+/tools/
