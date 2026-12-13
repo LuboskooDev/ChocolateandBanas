@@ -4,7 +4,7 @@
 #define HWID_MAX_IMGS 12
 #define HWID_IMG_LEN  24
 
-#define HWID_VERSION 3
+#define HWID_VERSION 4
 
 #define HWID_FLAG_FILE_SCAN 0x01
 #define HWID_FLAG_MAC       0x02
@@ -48,11 +48,13 @@ typedef struct _HWID_REPORT {
 
 #pragma pack(pop)
 
-#define ST_DISK   0x01
-#define ST_GUID   0x02
-#define ST_SMBIOS 0x04
-#define ST_VOLUME 0x08
-#define ST_ALL    0x0F
+#define ST_DISK       0x01
+#define ST_GUID       0x02
+#define ST_SMBIOS     0x04
+#define ST_VOLUME     0x08
+#define ST_SCSI       0x10
+#define ST_STORAGEID  0x20
+#define ST_ALL        0x3F
 
 #define IOCTL_HWID_GET      CTL_CODE(FILE_DEVICE_UNKNOWN, 0x801, METHOD_BUFFERED, FILE_READ_DATA)
 #define IOCTL_HWID_REGEN    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x802, METHOD_BUFFERED, FILE_WRITE_DATA)

@@ -1,23 +1,55 @@
-param([int]$Minutes = 300)
-$end = (Get-Date).AddMinutes($Minutes)
-$start = Get-Date
-$bad = 0; $n = 0
-$sn0 = (Get-CimInstance Win32_DiskDrive | Where-Object Index -eq 0).SerialNumber
+$ErrorActionPreference = 'Stop'
+$fail = @()
+function Note($m) { "  - $m"; $script:fail += $m }
 
-while ((Get-Date) -lt $end) {
-    $n++
-    $svc = (Get-Service HwidSpoof -ErrorAction SilentlyContinue).Status
-    $r   = & .\hwidctl.exe test 2>&1
-    $sn  = (Get-CimInstance Win32_DiskDrive | Where-Object Index -eq 0).SerialNumber
+$bcd = (bcdedit /enum) -join "`n"
+"TestSign : $($bcd -match 'testsigning\s+Yes')"
+"HVCI     : $((Get-CimInstance -Namespace root\Microsoft\Windows\DeviceGuard `
+            -ClassName Win32_DeviceGuard).SecurityServicesRunning -contains 2)"
 
-    if ($svc -ne 'Running' -or $r -notmatch '^PASS' -or $sn -ne $sn0) {
-        $bad++
-        "{0:HH:mm:ss} FAIL svc={1} sn={2} test={3}" -f (Get-Date), $svc, $sn, $r
-    } elseif ($n % 20 -eq 0) {
-        "{0:HH:mm:ss} ok #{1}" -f (Get-Date), $n
-    }
-    Start-Sleep -Seconds 90
+if ($bcd -notmatch 'testsigning\s+Yes') { Note 'test signing off' }
+
+foreach ($n in 'RobRun-Win64-Shipping', 'start_protected_game', 'EasyAntiCheat_EOS') {
+    if (Get-Process $n -ErrorAction SilentlyContinue) { Note "$n already running - spoof applied too late" }
 }
 
-"ran {0:N0} min, {1} checks, {2} failures" -f ((Get-Date) - $start).TotalMinutes, $n, $bad
-if ($bad) { exit 1 }
+$svc = (Get-Service HwidSpoof -ErrorAction SilentlyContinue).Status
+if ($svc -ne 'Running') { Note "HwidSpoof is '$svc'" }
+
+$r = & .\hwidctl.exe test 2>&1
+$r
+if ($r -notmatch '^PASS')  { Note 'kernel self-test failed' }
+if ($r -notmatch 'ran=0x3f') { Note 'not all sources exercised - a filter failed to attach' }
+
+$uuid = (Get-CimInstance Win32_ComputerSystemProduct).UUID
+$bios = (Get-CimInstance Win32_BIOS).SerialNumber
+$disk = (Get-CimInstance Win32_DiskDrive | Where-Object Index -eq 0).SerialNumber
+$guid = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Cryptography').MachineGuid
+$vol  = try { (Get-Volume -DriveLetter C).SerialNumber } catch { '' }
+$enum = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\Disk\Enum' -EA SilentlyContinue).'0'
+
+"UUID : $uuid"
+"BIOS : $bios"
+"Disk : $disk"
+"Guid : $guid"
+"Vol  : $vol"
+"Enum0: $enum"
+
+if (-not $uuid) { Note 'SMBIOS uuid empty' }
+if ($uuid -eq '00000000-0000-0000-0000-000000000000') { Note 'uuid is still the firmware default' }
+if ($bios -eq 'To be filled by O.E.M.') { Note 'BIOS serial unpatched' }
+if ($disk -and $enum -and $enum -notlike "*$disk*") { Note 'disk serial absent from Services\Disk\Enum (sources disagree)' }
+
+& .\hwidctl.exe regen | Out-Null
+Start-Sleep -Milliseconds 1200
+
+$uuid2 = (Get-CimInstance Win32_ComputerSystemProduct).UUID
+$bios2 = (Get-CimInstance Win32_BIOS).SerialNumber
+$disk2 = (Get-CimInstance Win32_DiskDrive | Where-Object Index -eq 0).SerialNumber
+$guid2 = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Cryptography').MachineGuid
+
+if ("$uuid|$bios|$disk|$guid" -eq "$uuid2|$bios2|$disk2|$guid2") { Note 'regen changed nothing' }
+if ($disk2 -and $disk -and $disk2.Length -ne $disk.Length) { Note "disk serial length moved $($disk.Length)->$($disk2.Length)" }
+
+if ($fail) { "`nGATE: FAIL"; exit 1 }
+"`nGATE: PASS ran=0x3f"

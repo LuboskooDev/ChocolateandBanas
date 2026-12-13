@@ -1,13 +1,23 @@
-git init; git add -A; git commit -m "hwidspoof v3"
+param([string]$Steam = 'C:\Program Files (x86)\Steam')
+$ErrorActionPreference = 'Stop'
 
-# on the test VM, elevated
-bcdedit /set testsigning on
-bcdedit /set nointegritychecks off
-# reboot, turn off Memory Integrity
+if (Get-Process steam -ErrorAction SilentlyContinue) { throw 'close Steam first' }
 
-.\build.ps1
-.\sign.ps1 -NewCert
-.\scripts\install.ps1
-.\scripts\gate.ps1
-.\hwidctl.exe get; .\hwidctl.exe test      # PASS ran=0xf
-.\scripts\gate.ps1; .\hwidctl.exe regen; .\scripts\gate.ps1
+# machine auth tokens: one per account ever used on this machine
+$tokens = @(Get-ChildItem $Steam -Filter 'ssfn*' -File -ErrorAction SilentlyContinue)
+foreach ($t in $tokens) {
+    Move-Item $t.FullName "$($t.FullName).old" -Force
+    "archived $($t.Name)"
+}
+if (-not $tokens.Count) { 'no ssfn token present' }
+
+# per-account last-login records
+$lu = Join-Path $Steam 'config\loginusers.vdf'
+if (Test-Path $lu) {
+    Copy-Item $lu "$lu.old" -Force
+    (Get-Content $lu) -replace '"Timestamp"\s+"\d+"', '"Timestamp" "0"' |
+        Set-Content $lu
+    'neutralised loginusers.vdf timestamps'
+}
+
+'next launch re-issues machine auth - expect a Steam Guard email, that is normal'

@@ -27,9 +27,12 @@ VOID     HwidCfgGenerate(VOID);
 BOOLEAN  HwidCfgLoad(VOID);
 VOID     HwidCfgSave(VOID);
 VOID     HwidCaptureReal(VOID);
-VOID     HwidSerialFor(PCSTR real, ULONG realLen, PCHAR out, ULONG outRoom);
+
+/* fake serial cut to realLen; realLen == 0 means full length */
+VOID     HwidSerial(ULONG realLen, PCHAR out, ULONG outRoom);
 ULONG    HwidLenA(PCSTR s);
 BOOLEAN  HwidCallerAllowed(PEPROCESS proc);
+
 NTSTATUS HwidDiskSerialVia(HANDLE h, PCHAR out, ULONG room);
 
 NTSTATUS HwidReadSmbios(PVOID* buf, ULONG* len);

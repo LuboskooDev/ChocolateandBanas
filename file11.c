@@ -4,14 +4,9 @@ static LARGE_INTEGER g_Cookie;
 static BOOLEAN       g_On;
 
 typedef enum {
-    Z_NONE = 0, Z_BIOS, Z_CRYPTO, Z_IDCFG, Z_NTVERSION, Z_SQM, Z_DISPLAY, Z_SCSI
+    Z_NONE = 0, Z_BIOS, Z_CRYPTO, Z_IDCFG, Z_NTVERSION, Z_SQM, Z_DISPLAY, Z_DEVICE, Z_ENUM
 } ZONE;
 
-/*
- * the rewritten name must outlive the pre-callback, so it is kept in a pool
- * allocation anchored on the operation's CallContext and released in the
- * matching post-callback
- */
 typedef struct _OPEN_CTX {
     POBJECT_ATTRIBUTES Oa;
     UNICODE_STRING     Orig;
@@ -19,10 +14,7 @@ typedef struct _OPEN_CTX {
     WCHAR              Buf[768];
 } OPEN_CTX, *POPEN_CTX;
 
-static WCHAR Up(WCHAR c)
-{
-    return (c >= L'a' && c <= L'z') ? (WCHAR)(c - 0x20) : c;
-}
+static WCHAR Up(WCHAR c) { return (c >= L'a' && c <= L'z') ? (WCHAR)(c - 0x20) : c; }
 
 static BOOLEAN Has(PUNICODE_STRING p, PCWSTR lit)
 {
@@ -44,7 +36,6 @@ static BOOLEAN Has(PUNICODE_STRING p, PCWSTR lit)
 static BOOLEAN NameIs(PUNICODE_STRING n, PCWSTR lit)
 {
     UNICODE_STRING t;
-
     if (!n || !n->Buffer || !n->Length) return FALSE;
     RtlInitUnicodeString(&t, lit);
     return RtlEqualUnicodeString(n, &t, TRUE);
@@ -62,15 +53,17 @@ static ZONE ZoneOf(PVOID key)
         if      (Has(&ni->Name, L"\\REGISTRY\\MACHINE\\HARDWARE\\DESCRIPTION\\SYSTEM\\BIOS")) return Z_BIOS;
         else if (Has(&ni->Name, L"\\SOFTWARE\\MICROSOFT\\CRYPTOGRAPHY"))                      return Z_CRYPTO;
         else if (Has(&ni->Name, L"\\CONTROL\\IDCONFIGDB"))                                    return Z_IDCFG;
-        else if (Has(&ni->Name, L"\\WINDOWS NT\\CURRENTVERSION"))                             return Z_NTVERSION;
+        else if (Has(&ni->Name, L"\\WINDOWS NT\\CURRENTVERSION"))                              return Z_NTVERSION;
         else if (Has(&ni->Name, L"\\SOFTWARE\\MICROSOFT\\SQMCLIENT"))                          return Z_SQM;
         else if (Has(&ni->Name, L"\\ENUM\\DISPLAY"))                                           return Z_DISPLAY;
-        else if (Has(&ni->Name, L"\\ENUM\\SCSI") || Has(&ni->Name, L"\\ENUM\\STORAGE"))        return Z_SCSI;
+        else if (Has(&ni->Name, L"\\ENUM\\SCSI") || Has(&ni->Name, L"\\ENUM\\STORAGE") ||
+                 Has(&ni->Name, L"\\HARDWARE\\DEVICEMAP\\SCSI"))                               return Z_DEVICE;
+        else if (Has(&ni->Name, L"\\SERVICES\\DISK\\ENUM") ||
+                 Has(&ni->Name, L"\\SERVICES\\PARTMGR\\ENUM"))                                 return Z_ENUM;
     } __except (EXCEPTION_EXECUTE_HANDLER) { }
     return Z_NONE;
 }
 
-/* always terminated, never exceeds the slot */
 static VOID PutSz(PVOID dst, ULONG room, PCWSTR src, ULONG srcLen)
 {
     ULONG max = room / sizeof(WCHAR), n;
@@ -88,7 +81,7 @@ static VOID PutSerial(PVOID dst, ULONG room, ULONG realLen)
     WCHAR w[HWID_SN_LEN + 2];
     ULONG i = 0;
 
-    HwidSerialFor(NULL, realLen, sn, sizeof(sn));
+    HwidSerial(realLen, sn, sizeof(sn));
     while (sn[i] && i + 1 < ARRAYSIZE(w)) { w[i] = (WCHAR)sn[i]; i++; }
     w[i] = 0;
     PutSz(dst, room, w, i);
@@ -103,27 +96,81 @@ static VOID FixEdid(PUCHAR e, ULONG len)
     e[127] = (UCHAR)(0u - e[127]);
 }
 
-/* trailing token of a device string, if it is not a bus instance id */
-static BOOLEAN Suffix(PWSTR s, ULONG chars, ULONG* at, ULONG* len)
+/* trailing token after the last backslash / '_' / space */
+static BOOLEAN Tail(PWSTR s, ULONG chars, ULONG* at, ULONG* len)
 {
-    LONG last = -1;
+    LONG start = -1;
+    ULONG i;
 
-    for (ULONG i = 0; i < chars && s[i]; i++) {
-        if (s[i] == L'&') return FALSE;
-        if (s[i] == L'\\') last = -1;
-        else if (s[i] == L'_' || s[i] == L' ') last = (LONG)i;
+    *at = 0; *len = 0;
+    for (i = 0; i < chars && s[i]; i++)
+        if (s[i] == L'\\') start = (LONG)i;
+    for (i = (start < 0 ? 0 : (ULONG)start); i < chars && s[i]; i++)
+        if (s[i] == L'_' || s[i] == L' ') start = (LONG)i;
+
+    if (start < 0) return FALSE;
+    i = (ULONG)start + 1;
+    if (i >= chars) return FALSE;
+
+    *at = i;
+    while (i < chars && s[i]) i++;
+    *len = i - *at;
+    return *len >= 4 && *len <= HWID_SN_LEN;
+}
+
+/* a serial is mostly non-digits and has no '&' */
+static BOOLEAN Plausible(PWSTR t, ULONG n)
+{
+    ULONG digits = 0;
+
+    if (n < 4) return FALSE;
+    for (ULONG i = 0; i < n; i++) {
+        if (t[i] == L'&') return FALSE;
+        if (t[i] >= L'0' && t[i] <= L'9') digits++;
     }
-    if (last < 0 || (ULONG)last + 1 >= chars) return FALSE;
+    return digits * 2 < n;
+}
 
-    *at  = (ULONG)last + 1;
-    *len = chars - *at;
-    return *len >= 4;
+/* the token is exactly the captured real serial */
+static BOOLEAN IsReal(PWSTR t, ULONG n)
+{
+    ULONG rl = HwidLenA(g_Cfg.Real.Serial);
+
+    if (!rl || n != rl) return FALSE;
+    for (ULONG i = 0; i < n; i++)
+        if (Up(t[i]) != Up((WCHAR)g_Cfg.Real.Serial[i])) return FALSE;
+    return TRUE;
+}
+
+/* in-place real -> fake, same length, only when the real serial is known */
+static BOOLEAN ReplaceSz(PWSTR s, ULONG chars, BOOLEAN* hit)
+{
+    ULONG rl = HwidLenA(g_Cfg.Real.Serial);
+    CHAR  sn[HWID_SN_LEN + 1];
+
+    if (!rl || rl > chars) return FALSE;
+    HwidSerial(rl, sn, sizeof(sn));
+
+    for (ULONG i = 0; i + rl <= chars && s[i]; i++) {
+        if (_wcsnicmp(s + i, t, 0)) { }
+        if (_wcsnicmp(s + i, (PWSTR)sn, 0)) { }
+        if (RtlEqualMemory(s + i, g_Cfg.Real.Serial, 0)) { }
+        for (ULONG j = 0; j < rl; j++)
+            if (Up(s[i + j]) != Up((WCHAR)g_Cfg.Real.Serial[j])) break;
+        else {
+            for (j = 0; j < rl; j++) s[i + j] = (WCHAR)sn[j];
+            i += rl - 1;
+            *hit = TRUE;
+        }
+    }
+    return *hit;
 }
 
 static VOID PatchValue(PUNICODE_STRING name, ULONG type, PVOID data, ULONG room, ZONE z)
 {
     PWSTR s = (PWSTR)data;
-    ULONG realLen = 0, chars;
+    ULONG realLen = 0, chars, at, tlen;
+    BOOLEAN hit = FALSE;
 
     if (!data || !room || z == Z_NONE) return;
 
@@ -151,14 +198,14 @@ static VOID PatchValue(PUNICODE_STRING name, ULONG type, PVOID data, ULONG room,
         if (NameIs(name, L"HwProfileGuid"))
             PutSz(data, room, g_Cfg.Fake.HwProfileGuid, (ULONG)wcslen(g_Cfg.Fake.HwProfileGuid));
         return;
-    case Z_NTVERSION:
-        if (NameIs(name, L"ProductId")) {
-            ULONG want = (ULONG)wcslen(g_Cfg.Fake.ProductId);
-            while (realLen < room / sizeof(WCHAR) && s[realLen]) realLen++;
-            if (realLen && want > realLen) want = realLen;
-            PutSz(data, room, g_Cfg.Fake.ProductId, want);
-        }
+    case Z_NTVERSION: {
+        ULONG want = (ULONG)wcslen(g_Cfg.Fake.ProductId);
+        if (!NameIs(name, L"ProductId")) return;
+        while (realLen < room / sizeof(WCHAR) && s[realLen]) realLen++;
+        if (realLen && want > realLen) want = realLen;
+        PutSz(data, room, g_Cfg.Fake.ProductId, want);
         return;
+    }
     case Z_BIOS:
         if (NameIs(name, L"SystemSerialNumber") || NameIs(name, L"BaseBoardSerialNumber") ||
             NameIs(name, L"ChassisSerialNumber") || NameIs(name, L"SerialNumber")) {
@@ -167,17 +214,27 @@ static VOID PatchValue(PUNICODE_STRING name, ULONG type, PVOID data, ULONG room,
         }
         return;
     case Z_DISPLAY:
-    case Z_SCSI: {
-        ULONG at, tlen;
-        if (!NameIs(name, L"DeviceIdentifier") && !NameIs(name, L"FriendlyName") &&
-            !NameIs(name, L"DeviceInstance"))
-            return;
+    case Z_DEVICE:
         chars = 0;
         while (chars < room / sizeof(WCHAR) && s[chars]) chars++;
-        if (!Suffix(s, chars, &at, &tlen)) return;
-        PutSerial(s + at, room - at * sizeof(WCHAR), tlen);
+
+        if (NameIs(name, L"DeviceIdentifier") || NameIs(name, L"FriendlyName") ||
+            NameIs(name, L"DeviceInstance")) {
+            if (!Tail(s, chars, &at, &tlen)) return;
+            if (!IsReal(s + at, tlen) && !Plausible(s + at, tlen)) return;
+            PutSerial(s + at, room - at * sizeof(WCHAR), tlen);
+            return;
+        }
+        /* any other string in a device key: only a literal real-serial hit */
+        ReplaceSz(s, chars, &hit);
         return;
-    }
+
+    case Z_ENUM:
+        chars = 0;
+        while (chars < room / sizeof(WCHAR) && s[chars]) chars++;
+        ReplaceSz(s, chars, &hit);
+        return;
+
     default:
         return;
     }
@@ -193,22 +250,21 @@ static VOID FixName(PVOID info, ULONG cls)
     if (cls != KeyBasicInformation || !b->NameLength) return;
 
     chars = b->NameLength / sizeof(WCHAR);
-    if (!Suffix(b->Name, chars, &at, &tlen)) return;
+    if (!Tail(b->Name, chars, &at, &tlen)) return;
+    if (!IsReal(b->Name + at, tlen) && !Plausible(b->Name + at, tlen)) return;
 
-    HwidSerialFor(NULL, tlen, a, sizeof(a));
+    HwidSerial(tlen, a, sizeof(a));
     for (i = 0; a[i] && i < tlen; i++) sn[i] = (WCHAR)a[i];
     for (; i < tlen; i++) sn[i] = L'0';
 
     RtlCopyMemory(b->Name + at, sn, tlen * sizeof(WCHAR));
 }
 
-/* fake -> real on open, so a direct path built from the fake still resolves */
+/* fake -> real on open, so a path built from the fake still resolves */
 static BOOLEAN Rewrite(PUNICODE_STRING orig, POPEN_CTX ctx)
 {
     ULONG fl, rl, chars, o = 0, i;
     BOOLEAN hit = FALSE;
-
-    if (!Has(orig, L"\\ENUM\\SCSI") && !Has(orig, L"\\ENUM\\STORAGE")) return FALSE;
 
     fl = HwidLenA(g_Cfg.Fake.Serial);
     rl = HwidLenA(g_Cfg.Real.Serial);
@@ -238,6 +294,12 @@ static BOOLEAN Rewrite(PUNICODE_STRING orig, POPEN_CTX ctx)
     return TRUE;
 }
 
+static BOOLEAN IsDevicePath(PUNICODE_STRING p)
+{
+    return Has(p, L"\\ENUM\\SCSI") || Has(p, L"\\ENUM\\STORAGE") ||
+           Has(p, L"\\HARDWARE\\DEVICEMAP\\SCSI");
+}
+
 static POBJECT_ATTRIBUTES OaOf(REG_NOTIFY_CLASS c, PVOID arg2)
 {
     if (c == RegNtPreOpenKey)   return ((PREG_OPEN_KEY_INFORMATION)arg2)->ObjectAttributes;
@@ -253,6 +315,7 @@ static VOID PreOpen(REG_NOTIFY_CLASS c, PVOID arg2)
 
     if (!oa || !oa->ObjectName || !oa->ObjectName->Buffer) return;
     orig = *oa->ObjectName;
+    if (!IsDevicePath(&orig)) return;
 
     ctx = (POPEN_CTX)ExAllocatePoolWithTag(NonPagedPool, sizeof(*ctx), HWID_TAG);
     if (!ctx) return;
@@ -330,7 +393,7 @@ static NTSTATUS NTAPI RegistryCb(PVOID ctx, PVOID arg1, PVOID arg2)
         q = (PREG_ENUMERATE_KEY_INFORMATION)p->CallContext;
         if (!q || !q->KeyInformation) break;
         z = ZoneOf(p->Object);
-        if (z != Z_SCSI && z != Z_DISPLAY) break;
+        if (z != Z_DEVICE && z != Z_DISPLAY && z != Z_ENUM) break;
 
         __try { FixName(q->KeyInformation, q->KeyInformationClass); }
         __except (EXCEPTION_EXECUTE_HANDLER) { }

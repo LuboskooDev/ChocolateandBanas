@@ -1,11 +1,9 @@
-param(
-    [string]$Subject = 'CN=HwidTest',
-    [switch]$NewCert
-)
+param([string]$Subject = 'CN=HwidTest', [switch]$NewCert)
 $ErrorActionPreference = 'Stop'
 $sys = 'driver\x64\Release\hwidspoof.sys'
 
-if ($NewCert -or -not (Get-ChildItem Cert:\LocalMachine\My | Where-Object Subject -eq $Subject)) {
+$have = Get-ChildItem Cert:\LocalMachine\My | Where-Object Subject -eq $Subject
+if ($NewCert -or -not $have) {
     $c = New-SelfSignedCertificate -Type CodeSigningCert -Subject $Subject `
         -CertStoreLocation Cert:\LocalMachine\My
     Export-Certificate -Cert $c -FilePath .\hwidtest.cer | Out-Null
@@ -14,8 +12,8 @@ if ($NewCert -or -not (Get-ChildItem Cert:\LocalMachine\My | Where-Object Subjec
     "created + trusted $Subject"
 }
 
-if (-not (Test-Path $sys)) { throw "missing $sys — build first" }
+if (-not (Test-Path $sys)) { throw "missing $sys - build first" }
 $signtool = (Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" |
              Sort-Object FullName -Descending | Select-Object -First 1).FullName
+if (-not $signtool) { throw 'signtool missing - install the SDK' }
 & $signtool sign /fd sha256 /n HwidTest /debug $sys
-"target: testsigning on, Secure Boot off, Memory Integrity off"

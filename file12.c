@@ -4,8 +4,8 @@
     L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e972-e325-11ce-bfc1-08002be10318}"
 
 /*
- * NetworkAddress is an opt-in override the NDIS miniport applies at bind time:
- * no hook, but the adapter needs a restart/replug to pick it up
+ * NetworkAddress is the NDIS miniport's own override, read at bind time - no hook.
+ * The adapter must be restarted (disable/enable or replug) to pick it up.
  */
 NTSTATUS MacApply(VOID)
 {

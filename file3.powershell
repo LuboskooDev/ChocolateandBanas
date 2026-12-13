@@ -1,11 +1,11 @@
-param(
-    [ValidateSet('Debug','Release')][string]$Config = 'Release'
-)
+param([ValidateSet('Debug','Release')][string]$Config = 'Release')
 $ErrorActionPreference = 'Stop'
-$msbuild = & "${env:ProgramFiles}\Microsoft Visual Studio\2022\Community\Common7\Tools\vswhere.exe" `
-    -latest -products * -requires Microsoft.Component.MSBuild -find MSBuild\**\Bin\MSBuild.exe |
-    Select-Object -First 1
-if (-not $msbuild) { throw 'MSBuild not found; open the solution in VS once, or fix vswhere path' }
+
+$vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+if (-not (Test-Path $vswhere)) { throw 'vswhere missing - install VS 2022' }
+$msbuild = & $vswhere -latest -products * -requires Microsoft.Component.MSBuild `
+    -find 'MSBuild\**\Bin\MSBuild.exe' | Select-Object -First 1
+if (-not $msbuild) { throw 'MSBuild not found' }
 
 foreach ($p in 'driver\hwidspoof.vcxproj', 'tool\hwidctl.vcxproj') {
     & $msbuild $p /m /p:Configuration=$Config /p:Platform=x64 /v:minimal

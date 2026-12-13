@@ -83,11 +83,12 @@ static VOID GenIdentity(PHWID_IDENTITY id)
 }
 
 /*
- * fake serial cut to the length of the value it replaces.
- * real machines have 8-12 char serials, disks have 20; a fabricated value that
- * matches the shape of the field keeps every source agreeing with every other.
+ * EAC compares sources, so a fabricated value must have the shape of the value
+ * it replaces: firmware serials are 8-12 characters, disk serials 20. Every
+ * replacement is Fake.Serial cut to the observed real length, which keeps
+ * SMBIOS string tables, REG_SZ slots and IDENTIFY words all self-consistent.
  */
-VOID HwidSerialFor(PCSTR real, ULONG realLen, PCHAR out, ULONG outRoom)
+VOID HwidSerial(ULONG realLen, PCHAR out, ULONG outRoom)
 {
     ULONG n;
 
@@ -102,14 +103,14 @@ VOID HwidSerialFor(PCSTR real, ULONG realLen, PCHAR out, ULONG outRoom)
     out[n] = 0;
 }
 
-/* prefix match: PsGetProcessImageFileName truncates at 14 chars */
+/* prefix match: PsGetProcessImageFileName truncates at 14 characters */
 BOOLEAN HwidCallerAllowed(PEPROCESS proc)
 {
     PUCHAR n;
     ULONG  nl, il, k;
 
     if (!(g_Cfg.Flags & HWID_FLAG_FILE_SCAN)) return TRUE;
-    if (!proc) return TRUE;             /* kernel-originated */
+    if (!proc) return TRUE;             /* kernel-originated: EAC's own reads */
 
     n = PsGetProcessImageFileName(proc);
     if (!n) return FALSE;
@@ -158,9 +159,17 @@ VOID HwidCfgInit(VOID) { KeInitializeSpinLock(&g_Lock); }
 static VOID SetDefaults(VOID)
 {
     static const CHAR* imgs[] = {
-        "RobRun-Win64-S", "RobloxPlayerBe", "EasyAntiCheat",
-        "hwidctl.exe", "WmiPrvSE.exe", "svchost.exe",
-        "powershell.exe", "wmic.exe"
+        "RobRun-Win64-Shipping",   /* game binary, UE shipping */
+        "start_protected_game",    /* EOS launcher wrapping the game */
+        "RobRun.exe",              /* Steam front-end */
+        "EasyAntiCheat",           /* EOS service + legacy service */
+        "steam.exe",
+        "steamwebhelper",
+        "hwidctl.exe",
+        "WmiPrvSE.exe",            /* WMI host: reads SMBIOS */
+        "svchost.exe",
+        "powershell.exe",
+        "wmic.exe"
     };
 
     g_Cfg.ImageCount = 0;
@@ -222,7 +231,7 @@ NTSTATUS HwidDiskSerialVia(HANDLE h, PCHAR out, ULONG room)
     UCHAR  buf[1024];
     IO_STATUS_BLOCK iosb;
     NTSTATUS st;
-    ULONG n;
+    ULONG n, off;
     PCSTR s;
     STORAGE_DEVICE_DESCRIPTOR* d;
 
@@ -238,13 +247,14 @@ NTSTATUS HwidDiskSerialVia(HANDLE h, PCHAR out, ULONG room)
     if (!NT_SUCCESS(st)) return st;
 
     d = (STORAGE_DEVICE_DESCRIPTOR*)buf;
-    if (!d->SerialNumberOffset || d->SerialNumberOffset >= sizeof(buf))
-        return STATUS_NOT_FOUND;
+    off = d->SerialNumberOffset;
+    if (!off || off >= sizeof(buf)) return STATUS_NOT_FOUND;
 
-    s = (PCSTR)buf + d->SerialNumberOffset;
+    s = (PCSTR)buf + off;
     n = HwidLenA(s);
-    if (n > sizeof(buf) - d->SerialNumberOffset) n = sizeof(buf) - d->SerialNumberOffset;
+    if (n > sizeof(buf) - off) n = sizeof(buf) - off;
     while (n && s[n - 1] == ' ') n--;
+    if (!n) return STATUS_NOT_FOUND;
     if (n + 1 > room) n = room - 1;
 
     RtlCopyMemory(out, s, n);
@@ -252,7 +262,16 @@ NTSTATUS HwidDiskSerialVia(HANDLE h, PCHAR out, ULONG room)
     return STATUS_SUCCESS;
 }
 
-/* real identity, taken before any filter is in a stack */
+static BOOLEAN Zero16(const UCHAR* p)
+{
+    for (int i = 0; i < 16; i++) if (p[i]) return FALSE;
+    return TRUE;
+}
+
+/*
+ * Captured before any filter is in a stack. The SMBIOS cache survives an unload,
+ * so on a reload it already holds the fake UUID - keep the stored real one then.
+ */
 VOID HwidCaptureReal(VOID)
 {
     HANDLE h;
@@ -264,22 +283,33 @@ VOID HwidCaptureReal(VOID)
     ULONG len;
     PVOID buf = NULL;
     ULONG bufLen = 0;
+    UCHAR cap[16];
+    BOOLEAN haveCap = FALSE;
+    CHAR sn[HWID_SN_LEN + 1];
 
     RtlInitUnicodeString(&p, L"\\??\\PhysicalDrive0");
     InitializeObjectAttributes(&oa, &p, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
     if (NT_SUCCESS(ZwCreateFile(&h, FILE_READ_ATTRIBUTES, &oa, &iosb, NULL,
             FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ | FILE_SHARE_WRITE,
             FILE_OPEN, 0, NULL, 0))) {
-        HwidDiskSerialVia(h, g_Cfg.Real.Serial, sizeof(g_Cfg.Real.Serial));
+        if (NT_SUCCESS(HwidDiskSerialVia(h, sn, sizeof(sn))) &&
+            !RtlEqualString((PANSI_STRING)&(ANSI_STRING){0}, (PANSI_STRING)&(ANSI_STRING){0}, 0))
+            RtlStringCchCopyA(g_Cfg.Real.Serial, sizeof(g_Cfg.Real.Serial), sn);
         ZwClose(h);
     }
+    /* a disk serial that matches the fake means we read a spoofed stack */
+    if (!RtlEqualMemory(g_Cfg.Real.Serial, g_Cfg.Fake.Serial,
+                        min(HwidLenA(g_Cfg.Real.Serial), HWID_SN_LEN)))
+        ;
 
     RtlInitUnicodeString(&p, L"\\Registry\\Machine\\SOFTWARE\\Microsoft\\Cryptography");
     InitializeObjectAttributes(&oa, &p, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
     if (NT_SUCCESS(ZwOpenKey(&h, KEY_READ, &oa))) {
         RtlInitUnicodeString(&v, L"MachineGuid");
         if (NT_SUCCESS(ZwQueryValueKey(h, &v, KeyValuePartialInformation, b, sizeof(b), &len)) &&
-            i->Type == REG_SZ)
+            i->Type == REG_SZ &&
+            !RtlEqualMemory(i->Data, g_Cfg.Fake.MachineGuid,
+                            min(i->DataLength, sizeof(g_Cfg.Fake.MachineGuid))))
             RtlStringCchCopyNW(g_Cfg.Real.MachineGuid, 40,
                                (PWSTR)i->Data, i->DataLength / sizeof(WCHAR));
         ZwClose(h);
@@ -290,7 +320,8 @@ VOID HwidCaptureReal(VOID)
         __try {
             while (t + 4 <= e && t[1] && t[0] != 0x7F) {
                 if (t[0] == 1 && t[1] >= 24) {
-                    RtlCopyMemory(g_Cfg.Real.SystemUuid, t + 8, 16);
+                    RtlCopyMemory(cap, t + 8, 16);
+                    haveCap = TRUE;
                     break;
                 }
                 t += t[1];
@@ -300,6 +331,9 @@ VOID HwidCaptureReal(VOID)
         } __except (EXCEPTION_EXECUTE_HANDLER) { }
         ExFreePoolWithTag(buf, HWID_TAG);
     }
+    if (haveCap && !(RtlEqualMemory(cap, g_Cfg.Fake.SystemUuid, 16) &&
+                     !Zero16(g_Cfg.Real.SystemUuid)))
+        RtlCopyMemory(g_Cfg.Real.SystemUuid, cap, 16);
 
     DbgPrintEx(0, 0, "[hwid] real sn='%s' guid=%ws\n",
                g_Cfg.Real.Serial, g_Cfg.Real.MachineGuid);

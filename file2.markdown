@@ -1,59 +1,58 @@
 # hwidspoof
 
-Kernel-mode HWID profile spoofer (WDK/WDM, Windows 10/11 x64).
-Four patch surfaces — SMBIOS cache, registry, storage IOCTLs, filesystem volume serial —
-all driven from one config so every source reports the same fabricated machine.
+Kernel-mode HWID profile spoofer for **Rob Run** (Kefir, Steam — `RobRun-Win64-Shipping.exe`)
+under **EasyAntiCheat**, WDK/WDM, Windows 10/11 x64.
+
+Six patch surfaces fed from one config so every source reports the same machine:
+
+    SMBIOS cache · registry values · STORAGE_QUERY_PROPERTY · ATA/SMART IDENTIFY
+    SCSI inquiry · volume serial
 
 ## Layout
 
     driver/   the .sys
     tool/     hwidctl.exe — get / regen / test / flags
-    scripts/  install, uninstall, gate, soak
-    docs/     DESIGN.md
+    scripts/  preflight, install, gate, launch, steam-reset, uninstall, soak
+    docs/     DESIGN, EAC-SURFACE, RUNBOOK
 
 ## Prerequisites
 
-* Visual Studio 2022 + WDK + SDK (matching versions)
-* Test signing on the target, Secure Boot off, Memory Integrity off
-* Administrator shell
+* VS 2022 + WDK + SDK (matching), x64
+* test signing on, Secure Boot off, Memory Integrity off
+* elevated shell
 
-## Build
+## Build and sign
 
-    .\build.ps1              # x64 Release, both projects
-    .\sign.ps1               # self-signed cert + sign the .sys
-
-Run once on a fresh machine to create the cert and trust it locally:
-
-    .\sign.ps1 -NewCert
+    .\build.ps1
+    .\sign.ps1 -NewCert        # once; later runs: .\sign.ps1
 
 ## Install
 
-    .\scripts\install.ps1                  # create + start the service
-    .\scripts\install.ps1 -Flags file_scan  # also enable the image allowlist
+    .\scripts\preflight.ps1
+    .\scripts\install.ps1 -Flags both
 
-## Verify
+## Gate, then launch
 
-    .\tool\x64\Release\hwidctl.exe get
-    .\tool\x64\Release\hwidctl.exe test    # expect PASS ran=0xf
-    .\scripts\gate.ps1                     # expect GATE: PASS
-    .\scripts\gate.ps1; .\hwidctl.exe regen; .\scripts\gate.ps1   # idempotency
+    .\scripts\gate.ps1                    # expect GATE: PASS ran=0x3f
+    .\scripts\launch.ps1 -AppId <appid>
 
-`ran` must be 0xf. A lower value means a check never executed, i.e. a filter
-silently failed to attach — that failure mode is easy to miss.
+Ordering is not optional: the driver must be up before `start_protected_game.exe`
+spawns `EasyAntiCheat_EOS.exe`, or EAC snapshots the real machine.
 
 ## Unload
 
-    .\scripts\uninstall.ps1
+    .\scripts\uninstall.ps1               # with the game closed
 
-## Design
+Hold one fake for a whole session; `regen` between sessions only.
 
-See `docs/DESIGN.md`. Coverage gaps are listed there too; read them before
-concluding a ban was evaded.
+## Audit trail
+
+`docs/EAC-SURFACE.md` lists every EAC read path, which handler answers it, and which
+ones are still open. Read the open column before concluding a ban was evaded.
 
 ## Notes
 
-* `FILE_SCAN` allowlist is prefix-matched: `PsGetProcessImageFileName` truncates at 14 chars.
-* Kernel-originated IRPs report no requesting process and are always allowed.
-* Every replacement is length-matched to the value it replaces, so SMBIOS string
-  tables and REG_SZ slots keep their shape.
-* Volume serial changes apply to new queries only; some cache in the FS.
+* `ran` must be `0x3f`. A lower value means a source never executed, not that it passed.
+* Kernel-originated IRPs carry no requestor and are always allowed — that is EAC's own
+  read path, so the allowlist never starves it.
+* Nothing hooks `.text`.

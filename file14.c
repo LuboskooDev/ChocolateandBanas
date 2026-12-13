@@ -67,11 +67,13 @@ static NTSTATUS CC(PDEVICE_OBJECT d, PIRP Irp)
     return STATUS_SUCCESS;
 }
 
-static VOID Teardown(VOID)
+static VOID RemoveControl(void)
 {
-    g_Ready = FALSE;
-    if (g_Reg)     { RegistryCbStop(); g_Reg = FALSE; }
-    if (g_Filters) { FiltersStop();    g_Filters = FALSE; }
+    UNICODE_STRING ln;
+
+    RtlInitUnicodeString(&ln, HWID_SYMLINK);
+    if (g_Link) { IoDeleteSymbolicLink(&ln); g_Link = FALSE; }
+    if (g_Dev)  { IoDeleteDevice(g_Dev); g_Dev = NULL; }
 }
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg)
@@ -83,7 +85,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg)
 
     HwidCfgInit();
     HwidCfgLoad();
-    HwidCaptureReal();          /* before anything is in the stacks */
+    HwidCaptureReal();          /* ahead of every filter */
     SmbiosPatch();
 
     RtlInitUnicodeString(&name, HWID_DEV_NAME);
@@ -111,11 +113,10 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg)
                SmbiosIsPatched(), g_Reg, g_Filters);
 
     if (!SmbiosIsPatched() || !g_Reg || !g_Filters) {
-        /* a failed DriverEntry does not call DriverUnload */
-        Teardown();
-        RtlInitUnicodeString(&link, HWID_SYMLINK);
-        if (g_Link) { IoDeleteSymbolicLink(&link); g_Link = FALSE; }
-        if (g_Dev)  { IoDeleteDevice(g_Dev); g_Dev = NULL; }
+        g_Ready = FALSE;
+        if (g_Reg)     { RegistryCbStop(); g_Reg = FALSE; }
+        if (g_Filters) { FiltersStop();    g_Filters = FALSE; }
+        RemoveControl();
         return STATUS_UNSUCCESSFUL;
     }
     return STATUS_SUCCESS;
@@ -124,17 +125,15 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg)
 VOID DriverUnload(PDRIVER_OBJECT drv)
 {
     LARGE_INTEGER d;
-    UNICODE_STRING ln;
 
     UNREFERENCED_PARAMETER(drv);
 
-    Teardown();                    /* filters first, control device last */
+    g_Ready = FALSE;
+    if (g_Reg)     { RegistryCbStop(); g_Reg = FALSE; }
+    if (g_Filters) { FiltersStop();    g_Filters = FALSE; }
+    RemoveControl();
 
-    RtlInitUnicodeString(&ln, HWID_SYMLINK);
-    if (g_Link) { IoDeleteSymbolicLink(&ln); g_Link = FALSE; }
-    if (g_Dev)  { IoDeleteDevice(g_Dev); g_Dev = NULL; }
-
-    d.QuadPart = -10LL * 10000LL;  /* 10 ms for in-flight IRPs */
+    d.QuadPart = -10LL * 10000LL;
     KeDelayExecutionThread(KernelMode, FALSE, &d);
     DbgPrintEx(0, 0, "[hwid] down\n");
 }

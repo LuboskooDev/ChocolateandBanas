@@ -59,7 +59,7 @@ static BOOLEAN SameBytes(PUCHAR a, PUCHAR b, ULONG n)
     __except (EXCEPTION_EXECUTE_HANDLER) { return FALSE; }
 }
 
-/* the qword in one of nt's writable sections that points at a table copy */
+/* qword inside an nt writable section that points at a copy of the table */
 static PCHAR LocateCached(PUCHAR probe, ULONG probeLen)
 {
     UNICODE_STRING u;
@@ -90,7 +90,6 @@ static PCHAR LocateCached(PUCHAR probe, ULONG probeLen)
     return NULL;
 }
 
-/* nth string (1-based) after the formatted area */
 static BOOLEAN NthStr(PUCHAR* cur, PUCHAR end, UCHAR index)
 {
     PUCHAR s = *cur;
@@ -107,7 +106,7 @@ static BOOLEAN NthStr(PUCHAR* cur, PUCHAR end, UCHAR index)
     return TRUE;
 }
 
-/* replace with a fake of the same length so no later field shifts */
+/* same-length overwrite: SMBIOS strings are NUL-delimited, lengths must not move */
 static VOID PutStr(PUCHAR end, PUCHAR s)
 {
     CHAR  sn[HWID_SN_LEN + 1];
@@ -116,7 +115,7 @@ static VOID PutStr(PUCHAR end, PUCHAR s)
     while (s + have < end && s[have]) have++;
     if (!have) return;
 
-    HwidSerialFor(NULL, have, sn, sizeof(sn));
+    HwidSerial(have, sn, sizeof(sn));
     n = HwidLenA(sn);
     if (n > have) n = have;
 
@@ -139,14 +138,14 @@ static VOID Walk(VOID)
         switch (type) {
         case 1:
             if (len >= 24) RtlCopyMemory(t + 8, g_Cfg.Fake.SystemUuid, 16);
-            if (len > 7) idx = t[7];
+            if (len > 7) idx = t[7];            /* serial */
             break;
-        case 2:
-        case 3:
+        case 2:                                  /* baseboard: serial only, no uuid field */
+        case 3:                                  /* chassis: serial */
             if (len > 7) idx = t[7];
             break;
         case 4:
-            if (len > 0x20) idx = t[0x20];
+            if (len > 0x20) idx = t[0x20];        /* processor serial */
             break;
         default:
             break;

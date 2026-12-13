@@ -1,4 +1,3 @@
-# build output
 x64/
 Debug/
 Release/
@@ -13,8 +12,6 @@ Release/
 *.VC.opendb
 .vs/
 ipch/
-# signing artifacts
 *.cer
 *.pfx
-# local config
 /tools/

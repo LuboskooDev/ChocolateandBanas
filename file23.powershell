@@ -1,0 +1,21 @@
+param([int]$Minutes = 300)
+$end = (Get-Date).AddMinutes($Minutes); $start = Get-Date; $bad = 0; $n = 0
+$sn0 = (Get-CimInstance Win32_DiskDrive | Where-Object Index -eq 0).SerialNumber
+
+while ((Get-Date) -lt $end) {
+    $n++
+    $svc  = (Get-Service HwidSpoof -ErrorAction SilentlyContinue).Status
+    $r    = & .\hwidctl.exe test 2>&1
+    $sn   = (Get-CimInstance Win32_DiskDrive | Where-Object Index -eq 0).SerialNumber
+    $game = [bool](Get-Process RobRun-Win64-Shipping -ErrorAction SilentlyContinue)
+
+    if ($svc -ne 'Running' -or $r -notmatch '^PASS' -or $sn -ne $sn0 -or -not $game) {
+        $bad++
+        "{0:HH:mm:ss} FAIL svc={1} sn={2} game={3} test={4}" -f (Get-Date), $svc, $sn, $game, $r
+    } elseif ($n % 20 -eq 0) {
+        "{0:HH:mm:ss} ok #{1}" -f (Get-Date), $n
+    }
+    Start-Sleep -Seconds 90
+}
+"ran {0:N0} min, {1} checks, {2} failures" -f ((Get-Date) - $start).TotalMinutes, $n, $bad
+if ($bad) { exit 1 }

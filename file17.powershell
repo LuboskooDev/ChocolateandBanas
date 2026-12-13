@@ -1,38 +1,33 @@
-param(
-    [ValidateSet('none','file_scan','mac','both')][string]$Flags = 'none',
-    [string]$Root = (Split-Path $PSScriptRoot -Parent)
-)
 $ErrorActionPreference = 'Stop'
-if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
-        ).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    throw 'run elevated'
+$bad = @()
+function Chk($ok, $msg) { if ($ok) { "ok   $msg" } else { $bad += $msg; "FAIL $msg" } }
+
+$p = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
+Chk $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) 'elevated shell'
+Chk ((bcdedit /enum) -join "`n" -match 'testsigning\s+Yes') 'test signing on'
+Chk ((bcdedit /enum) -join "`n" -match 'nointegritychecks\s+Off') 'nointegritychecks off'
+
+$hvci = try {
+    (Get-CimInstance -Namespace root\Microsoft\Windows\DeviceGuard `
+        -ClassName Win32_DeviceGuard).SecurityServicesRunning -contains 2
+} catch { $false }
+Chk (-not $hvci) 'Memory Integrity / HVCI off'
+
+$sb = try { Confirm-SecureBootUEFI } catch { $null }
+Chk ($sb -ne $true) 'Secure Boot off (or VM without it)'
+
+Chk (Test-Path 'driver\x64\Release\hwidspoof.sys') 'driver built'
+Chk (Test-Path 'tool\x64\Release\hwidctl.exe')      'tool built'
+Chk (-not $sb -or (Get-ChildItem Cert:\LocalMachine\Root |
+     Where-Object Subject -eq 'CN=HwidTest'))       'test cert trusted'
+
+foreach ($n in 'RobRun-Win64-Shipping', 'start_protected_game', 'EasyAntiCheat_EOS') {
+    $proc = Get-Process $n -ErrorAction SilentlyContinue
+    Chk (-not $proc) "$n not already running"
 }
 
-$sys = Join-Path $Root 'driver\x64\Release\hwidspoof.sys'
-$ctl = Join-Path $Root 'tool\x64\Release\hwidctl.exe'
-foreach ($f in $sys, $ctl) { if (-not (Test-Path $f)) { throw "missing $f - build + sign first" } }
+"arch : $env:PROCESSOR_ARCHITECTURE"
+"build: $((Get-Item 'driver\x64\Release\hwidspoof.sys' -ErrorAction SilentlyContinue).LastWriteTime)"
 
-$dst = 'C:\hwid'
-New-Item -ItemType Directory -Force -Path $dst | Out-Null
-Copy-Item $sys, $ctl -Destination $dst -Force
-
-if (Get-Service HwidSpoof -ErrorAction SilentlyContinue) {
-    sc.exe stop HwidSpoof | Out-Null
-    sc.exe delete HwidSpoof | Out-Null
-    Start-Sleep -Milliseconds 500
-}
-
-sc.exe create HwidSpoof type= kernel start= demand binPath= "$dst\hwidspoof.sys" | Out-Null
-sc.exe start HwidSpoof | Out-Null
-Start-Sleep -Milliseconds 500
-
-$svc = (Get-Service HwidSpoof).Status
-"service : $svc"
-if ($svc -ne 'Running') { throw 'driver did not start - check Get-WinEvent System' }
-
-switch ($Flags) {
-    'file_scan' { & "$dst\hwidctl.exe" flags on  | Out-Null }
-    'mac'       { & "$dst\hwidctl.exe" flags mac | Out-Null }
-    'both'      { & "$dst\hwidctl.exe" flags both | Out-Null }
-}
-& "$dst\hwidctl.exe" test
+if ($bad) { "`nPREFLIGHT FAIL"; $bad | ForEach-Object { " - $_" }; exit 1 }
+"`nPREFLIGHT PASS"

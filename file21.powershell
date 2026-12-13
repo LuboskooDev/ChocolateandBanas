@@ -1,0 +1,45 @@
+param(
+    [string]$Steam = 'C:\Program Files (x86)\Steam\steam.exe',
+    [string]$AppId = '',
+    [int]$SettleSeconds = 75,
+    [switch]$ResetSteam
+)
+$ErrorActionPreference = 'Stop'
+
+$svc = (Get-Service HwidSpoof -ErrorAction SilentlyContinue).Status
+if ($svc -ne 'Running') { throw "HwidSpoof is '$svc' - run scripts\install.ps1 first" }
+
+foreach ($n in 'RobRun-Win64-Shipping', 'start_protected_game') {
+    if (Get-Process $n -ErrorAction SilentlyContinue) { throw "$n already running - close it first" }
+}
+foreach ($n in 'EasyAntiCheat_EOS', 'EasyAntiCheat') {
+    $s = Get-Service $n -ErrorAction SilentlyContinue
+    if ($s -and $s.Status -eq 'Running') { "note: $n resident from a previous session" }
+}
+
+if ($ResetSteam) { & (Join-Path $PSScriptRoot 'steam-reset.ps1') }
+
+& (Join-Path $PSScriptRoot 'gate.ps1')
+if ($LASTEXITCODE) { throw 'gate failed - not launching' }
+
+$wanted = (& .\hwidctl.exe get) -join "`n"
+"launching with:`n$wanted"
+
+if ($AppId) { Start-Process $Steam -ArgumentList "-applaunch $AppId" }
+else        { 'start the game from Steam now' }
+
+$end = (Get-Date).AddSeconds($SettleSeconds)
+$saw = $false
+while ((Get-Date) -lt $end) {
+    $p = Get-Process RobRun-Win64-Shipping -ErrorAction SilentlyContinue
+    if ($p) { $saw = $true; "game up (pid $($p.Id))"; break }
+    Start-Sleep -Seconds 3
+}
+if (-not $saw) { throw 'game never appeared - EAC may have blocked the driver' }
+
+Start-Sleep -Seconds 15
+if (-not (Get-Process RobRun-Win64-Shipping -ErrorAction SilentlyContinue)) {
+    throw 'game exited after launch - check Event Viewer for an EAC kick'
+}
+"still alive; post-launch self-test: $((& .\hwidctl.exe test) -join ' ')"
+if ((Get-Process EasyAntiCheat_EOS -ErrorAction SilentlyContinue)) { 'EAC service is up' }

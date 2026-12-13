@@ -1,15 +1,36 @@
-$ErrorActionPreference = 'Continue'
+param(
+    [ValidateSet('off','file_scan','mac','both')][string]$Flags = 'off',
+    [string]$Root = (Split-Path $PSScriptRoot -Parent)
+)
+$ErrorActionPreference = 'Stop'
 if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
-        ).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    throw 'run elevated'
+        ).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'run elevated' }
+
+$sys = Join-Path $Root 'driver\x64\Release\hwidspoof.sys'
+$ctl = Join-Path $Root 'tool\x64\Release\hwidctl.exe'
+foreach ($f in $sys, $ctl) { if (-not (Test-Path $f)) { throw "missing $f - build + sign first" } }
+
+$dst = 'C:\hwid'
+New-Item -ItemType Directory -Force -Path $dst | Out-Null
+Copy-Item $sys, $ctl -Destination $dst -Force
+
+if (Get-Service HwidSpoof -ErrorAction SilentlyContinue) {
+    sc.exe stop HwidSpoof | Out-Null
+    sc.exe delete HwidSpoof | Out-Null
+    Start-Sleep -Milliseconds 600
 }
 
-sc.exe stop HwidSpoof | Out-Null
-Start-Sleep -Milliseconds 500
-sc.exe delete HwidSpoof | Out-Null
+sc.exe create HwidSpoof type= kernel start= demand binPath= "$dst\hwidspoof.sys" | Out-Null
+sc.exe start HwidSpoof | Out-Null
+Start-Sleep -Milliseconds 600
 
-if (Test-Path 'HKLM:\SYSTEM\CurrentControlSet\Services\HwidSpoof') {
-    'service key still present - reboot to finish removal'
-} else {
-    'service removed (config kept at HKLM\SOFTWARE\HwidSpoof)'
+$svc = (Get-Service HwidSpoof).Status
+"service : $svc"
+if ($svc -ne 'Running') {
+    Get-WinEvent -LogName System -MaxEvents 15 |
+        Where-Object ProviderName -eq 'Service Control Manager' | Format-Table -Auto
+    throw 'driver did not start'
 }
+
+if ($Flags -ne 'off') { & "$dst\hwidctl.exe" flags $Flags | Out-Null }
+& "$dst\hwidctl.exe" test

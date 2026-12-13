@@ -15,9 +15,62 @@ static BOOLEAN OpenDrive(PHANDLE h)
 
     RtlInitUnicodeString(&p, L"\\??\\PhysicalDrive0");
     InitializeObjectAttributes(&oa, &p, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
-    return NT_SUCCESS(ZwCreateFile(h, FILE_READ_ATTRIBUTES, &oa, &iosb, NULL,
-        FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ | FILE_SHARE_WRITE,
-        FILE_OPEN, 0, NULL, 0));
+    return NT_SUCCESS(ZwCreateFile(h,
+        FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES,
+        &oa, &iosb, NULL, FILE_ATTRIBUTE_NORMAL,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN, 0, NULL, 0));
+}
+
+static VOID TestScsi(HANDLE h, PHWID_REPORT r, PCHAR sn)
+{
+    SCSI_PASS_THROUGH_DIRECT* s;
+    UCHAR cdb[16], data[252];
+    UCHAR buf[sizeof(SCSI_PASS_THROUGH_DIRECT) + 64];
+    IO_STATUS_BLOCK iosb;
+
+    r->Ran |= ST_SCSI;
+    RtlZeroMemory(buf, sizeof(buf));
+    RtlZeroMemory(cdb, sizeof(cdb));
+    RtlZeroMemory(data, sizeof(data));
+
+    s = (SCSI_PASS_THROUGH_DIRECT*)buf;
+    s->Length = sizeof(*s);
+    s->CdbLength = 6;
+    s->DataIn = TRUE;
+    s->DataBuffer = data;
+    s->DataTransferLength = sizeof(data);
+    s->TimeOutValue = 10;
+    s->Cdb[0] = 0x12;
+    s->Cdb[1] = 0x01;      /* EVPD */
+    s->Cdb[2] = 0x80;      /* unit serial */
+
+    if (!NT_SUCCESS(ZwDeviceIoControlFile(h, NULL, NULL, NULL, &iosb,
+            IOCTL_SCSI_PASS_THROUGH_DIRECT, s, sizeof(*s), s, sizeof(buf))) ||
+        data[1] != 0x80 || !data[3]) {
+        r->Mask |= ST_SCSI;
+        return;
+    }
+    for (ULONG i = 0; i < data[3] && sn[i]; i++)
+        if (data[4 + i] != (UCHAR)sn[i]) { r->Mask |= ST_SCSI; return; }
+}
+
+static VOID TestStorageId(HANDLE h, PHWID_REPORT r, PCHAR sn)
+{
+    UCHAR buf[1024];
+    IO_STATUS_BLOCK iosb;
+    ULONG n = HwidLenA(sn);
+
+    r->Ran |= ST_STORAGEID;
+    RtlZeroMemory(buf, sizeof(buf));
+
+    if (!NT_SUCCESS(ZwDeviceIoControlFile(h, NULL, NULL, NULL, &iosb,
+            IOCTL_DISK_GET_STORAGEID, NULL, 0, buf, sizeof(buf))) || !n) {
+        r->Mask |= ST_STORAGEID;
+        return;
+    }
+    for (ULONG i = 0; i + n <= sizeof(buf); i++)
+        if (!_strnicmp((PCSTR)buf + i, sn, n)) return;
+    r->Mask |= ST_STORAGEID;
 }
 
 NTSTATUS HwidSelfTest(PHWID_REPORT r)
@@ -33,20 +86,25 @@ NTSTATUS HwidSelfTest(PHWID_REPORT r)
 
     RtlZeroMemory(r, sizeof(*r));
 
-    /* 1: disk serial, read back through our own filter */
     if (OpenDrive(&h)) {
-        r->Ran |= ST_DISK;
-        if (NT_SUCCESS(HwidDiskSerialVia(h, sn, sizeof(sn)))) {
-            CHAR want[HWID_SN_LEN + 1];
-            RtlCopyMemory(want, g_Cfg.Fake.Serial, HWID_SN_LEN);
-            want[HWID_SN_LEN - 1] = '0';
-            want[HWID_SN_LEN] = 0;
-            if (!EqA(sn, want)) r->Mask |= ST_DISK;
-        } else r->Mask |= ST_DISK;
-        ZwClose(h);
-    } else r->Mask |= ST_DISK;
+        CHAR want[HWID_SN_LEN + 1];
 
-    /* 2: MachineGuid, read back through the registry callback */
+        r->Ran |= ST_DISK;
+        RtlCopyMemory(want, g_Cfg.Fake.Serial, HWID_SN_LEN);
+        want[HWID_SN_LEN - 1] = '0';
+        want[HWID_SN_LEN] = 0;
+
+        if (NT_SUCCESS(HwidDiskSerialVia(h, sn, sizeof(sn)))) {
+            if (!EqA(sn, want)) r->Mask |= ST_DISK;
+            else { TestScsi(h, r, sn); TestStorageId(h, r, sn); }
+        } else {
+            r->Mask |= ST_DISK;
+        }
+        ZwClose(h);
+    } else {
+        r->Mask |= ST_DISK;
+    }
+
     r->Ran |= ST_GUID;
     RtlInitUnicodeString(&p, L"\\Registry\\Machine\\SOFTWARE\\Microsoft\\Cryptography");
     InitializeObjectAttributes(&oa, &p, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
@@ -58,7 +116,6 @@ NTSTATUS HwidSelfTest(PHWID_REPORT r)
         ZwClose(h);
     } else r->Mask |= ST_GUID;
 
-    /* 3: SMBIOS system uuid from a fresh query */
     r->Ran |= ST_SMBIOS;
     {
         PVOID copy = NULL;
@@ -83,7 +140,6 @@ NTSTATUS HwidSelfTest(PHWID_REPORT r)
         } else r->Mask |= ST_SMBIOS;
     }
 
-    /* 4: volume serial of the system volume */
     r->Ran |= ST_VOLUME;
     {
         UCHAR vb[sizeof(FILE_FS_VOLUME_INFORMATION) + 64];
